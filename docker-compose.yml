@@ -1,0 +1,60 @@
+services:
+  bot:
+    build: .
+    command: ["yarn", "bot"]
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      SOCIAL_MANAGER_DATA_DIR: /app/data
+      SOCIAL_MANAGER_CONFIG_DIR: /app/config
+      SOCIAL_MANAGER_SECRETS_DIR: /run/social-manager-secrets
+    volumes:
+      - ./config:/app/config:ro
+      - ./data:/app/data
+      - ./.secrets:/run/social-manager-secrets:ro
+
+  publisher:
+    build: .
+    command: ["yarn", "publisher"]
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      SOCIAL_MANAGER_DATA_DIR: /app/data
+      SOCIAL_MANAGER_CONFIG_DIR: /app/config
+      SOCIAL_MANAGER_SECRETS_DIR: /run/social-manager-secrets
+    volumes:
+      - ./config:/app/config:ro
+      - ./data:/app/data
+      - ./.secrets:/run/social-manager-secrets:ro
+
+  scheduler:
+    build: .
+    command: ["cron", "-f"]
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      SOCIAL_MANAGER_DATA_DIR: /app/data
+      SOCIAL_MANAGER_CONFIG_DIR: /app/config
+      SOCIAL_MANAGER_SECRETS_DIR: /run/social-manager-secrets
+    volumes:
+      - ./config:/app/config:ro
+      - ./data:/app/data
+      - ./.secrets:/run/social-manager-secrets:ro
+
+  login:
+    build: .
+    command: ["./docker/start-login.sh"]
+    profiles: ["login"]
+    shm_size: "1gb"
+    environment:
+      NODE_ENV: production
+      SOCIAL_MANAGER_DATA_DIR: /app/data
+      SOCIAL_MANAGER_CONFIG_DIR: /app/config
+      SOCIAL_MANAGER_SECRETS_DIR: /run/social-manager-secrets
+      DISPLAY: :99
+    ports:
+      - "6080:6080"
+    volumes:
+      - ./config:/app/config:ro
+      - ./data:/app/data
+      - ./.secrets:/run/social-manager-secrets:ro

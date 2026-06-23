@@ -1,0 +1,9 @@
+node_modules
+dist
+data
+.secrets
+.env
+.env.*
+coverage
+.git
+.DS_Store

@@ -1,0 +1,6 @@
+PATH=/usr/local/bin:/usr/bin:/bin
+NODE_ENV=production
+SOCIAL_MANAGER_DATA_DIR=/app/data
+SOCIAL_MANAGER_CONFIG_DIR=/app/config
+SOCIAL_MANAGER_SECRETS_DIR=/run/social-manager-secrets
+* * * * * cd /app && /usr/local/bin/yarn schedule:tick >> /proc/1/fd/1 2>> /proc/1/fd/2

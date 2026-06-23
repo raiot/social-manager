@@ -1,0 +1,72 @@
+forbidden_topics:
+  - partisan politics
+  - electoral politics
+  - political parties
+  - politicians
+  - government controversy
+  - religion
+  - religious debate
+  - religious doctrine
+  - medical promises
+  - veterinary diagnosis
+  - medication dosage advice
+  - emergency veterinary instructions
+  - financial advice
+  - personal attacks
+  - adult content
+  - illegal activity
+
+forbidden_phrases:
+  - guaranteed results
+  - 10x overnight
+  - you won't believe
+  - left vs right
+  - vote for
+  - apoya a este partido
+  - vota por
+  - cura garantizada
+  - tratamiento garantizado
+  - diagnostico seguro
+  - dosis recomendada
+  - sustituye al veterinario
+  - no necesitas veterinario
+
+# JavaScript regex source strings. They are matched case-insensitively.
+blocked_regexes:
+  - "\\bkill\\b"
+  - "\\bguaranteed cure\\b"
+  - "\\bcure guaranteed\\b"
+  - "\\bdiagnose\\b"
+  - "\\bdosage\\b"
+  - "\\b(pendej[oa]s?|chingad[ao]s?|pinche|cabron(?:es)?|mierda|joder|culer[oa]s?)\\b"
+  - "\\b(fuck|shit|bullshit|asshole)\\b"
+
+hard_rules:
+  - Do not invent statistics, quotes, or private facts.
+  - Do not post about breaking news or pet-health alerts unless the source is explicitly provided.
+  - Do not mention internal tools, secrets, or implementation details.
+  - Do not claim PetMed cures, diagnoses, treats, prevents, or guarantees health outcomes.
+  - Do not give medication dosages, treatment instructions, or emergency veterinary advice.
+  - Do not shame caregivers for forgetting, struggling, or learning.
+  - Do not use profanity, insults, or vulgar language.
+  - Do not post about politics, political parties, elections, politicians, religion, religious doctrine, or religious debate.
+  - Encourage consulting a veterinarian for medical decisions when relevant.
+  - Do not publish replies unless the user explicitly requests a reply and provides or approves the target X URL.
+
+publishing:
+  dry_run: false
+  publish_enabled: true
+  allow_replies: false
+  max_characters: 280
+  require_pre_publish_screenshot: true
+  headless: true
+  allowed_x_url_prefixes:
+    - "https://x.com/"
+    - "https://twitter.com/"
+
+generation:
+  provider: gemini
+  model: gemini-3.1-flash-lite
+  temperature: 0.9
+  reasoning_effort: medium
+  max_output_tokens: 512

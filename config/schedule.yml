@@ -1,0 +1,15 @@
+enabled: true
+timezone: America/Hermosillo
+approval_chat_id: ""
+
+windows:
+  - days: [sun, mon, tue, wed, thu, fri, sat]
+    at: ["09:00", "13:00", "17:00"]
+
+topics:
+  - "recordatorios para cuidar a las patitas con mas calma"
+  - "organizar vacunas y medicinas sin estres"
+  - "celebrar pequenos avances en el cuidado diario de las mascotas"
+  - "lo emocionante de construir PetMed para familias con mascotas"
+  - "citas, vacunas y pequenos cuidados que ayudan a sentir mas tranquilidad"
+  - "acompanar a familias que quieren cuidar mejor a perritos y gatitos"
