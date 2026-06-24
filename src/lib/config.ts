@@ -21,6 +21,13 @@ const GenerationSchema = z.object({
   max_output_tokens: z.number().int().positive().optional(),
 });
 
+const RetweetScoutSchema = z.object({
+  timeline: z.enum(["following", "home"]).default("following"),
+  sample_size: z.number().int().positive().max(20).default(5),
+  candidate_scan_limit: z.number().int().positive().max(50).default(25),
+  required_keywords: z.array(z.string()).default([]),
+});
+
 const ConstraintsSchema = z.object({
   forbidden_topics: z.array(z.string()).default([]),
   forbidden_phrases: z.array(z.string()).default([]),
@@ -28,6 +35,7 @@ const ConstraintsSchema = z.object({
   hard_rules: z.array(z.string()).default([]),
   publishing: PublishingSchema.default({}),
   generation: GenerationSchema.default({}),
+  retweets: RetweetScoutSchema.default({}),
 });
 
 const ScheduleWindowSchema = z.object({

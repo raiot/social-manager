@@ -28,6 +28,23 @@ import { requireSecret } from "../lib/secrets";
 const token = requireSecret("telegram_bot_token");
 const allowedChats = new Set(allowedChatIds());
 const bot = new Telegraf(token);
+const telegramCommands = [
+  { command: "start", description: "Show help and current commands" },
+  { command: "status", description: "Show pause, dry-run, publish, and reply mode" },
+  { command: "draft", description: "Create a post draft from a topic" },
+  { command: "reply", description: "Create a reply draft for an X URL" },
+  { command: "queue", description: "List active post/reply drafts" },
+  { command: "approve", description: "Approve a draft by full id" },
+  { command: "reject", description: "Reject a draft by full id" },
+  { command: "edit", description: "Edit a draft locally without calling the model" },
+  { command: "suggest", description: "Ask the model for a new draft version" },
+  { command: "retry", description: "Retry a failed publish" },
+  { command: "retweet_scout", description: "Pick a random tweet from the latest 5 timeline posts" },
+  { command: "retweets", description: "List active retweet/quote requests" },
+  { command: "quote_retweet", description: "Write quote-retweet text locally" },
+  { command: "pause", description: "Pause publishing" },
+  { command: "resume", description: "Resume publishing" },
+];
 
 function chatId(ctx: { chat?: { id: number | string } }): string | undefined {
   return ctx.chat?.id === undefined ? undefined : String(ctx.chat.id);
@@ -150,6 +167,7 @@ bot.start(async (ctx) => {
       "/suggest draft_id suggestion - ask the model for a new version",
       "/retry draft_id - retry a failed publish",
       "/retweet_scout - manually pick a random tweet from the latest 5 timeline posts",
+      "/retweets - list active retweet/quote requests",
       "/quote_retweet retweet_id comment - write quote text locally",
       "/pause and /resume - kill switch",
       "/status - current mode",
@@ -618,9 +636,13 @@ bot.on("text", async (ctx) => {
   }
 });
 
-bot.launch().then(() => {
-  console.log("telegram bot started");
-});
+bot.telegram
+  .setMyCommands(telegramCommands)
+  .then(() => bot.launch())
+  .then(() => {
+    console.log("telegram bot started");
+    console.log("telegram command menu updated");
+  });
 
 process.once("SIGINT", () => bot.stop("SIGINT"));
 process.once("SIGTERM", () => bot.stop("SIGTERM"));

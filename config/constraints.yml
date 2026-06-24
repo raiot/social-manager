@@ -70,3 +70,41 @@ generation:
   temperature: 0.9
   reasoning_effort: medium
   max_output_tokens: 512
+
+retweets:
+  # "following" forces the X Following/Siguiendo tab. "home" allows whichever
+  # Home tab X serves, which is usually too broad for this account.
+  timeline: following
+  sample_size: 5
+  candidate_scan_limit: 25
+  required_keywords:
+    - pet
+    - pets
+    - dog
+    - dogs
+    - cat
+    - cats
+    - puppy
+    - kitten
+    - vet
+    - veterinarian
+    - veterinary
+    - animal health
+    - mascota
+    - mascotas
+    - perro
+    - perros
+    - perrito
+    - perritos
+    - gato
+    - gatos
+    - gatito
+    - gatitos
+    - veterinario
+    - veterinaria
+    - vacuna
+    - vacunas
+    - medicina
+    - medicamento
+    - cuidado
+    - patitas

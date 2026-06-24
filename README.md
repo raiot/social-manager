@@ -13,7 +13,7 @@ The default mode publishes approved drafts automatically: `dry_run: false` and `
 - Publishes approved drafts through Playwright using a persistent Chromium profile.
 - Confirms in Telegram when an approved draft is published.
 - Notifies Telegram when publishing fails and offers Retry.
-- Can manually scout the X home timeline, pick one random tweet from the latest 5 visible posts, and request Telegram approval for a retweet or quote retweet.
+- Can manually scout the X Following/Siguiendo timeline, pick one random relevant tweet from the latest visible candidates, and request Telegram approval for a retweet or quote retweet.
 - Blocks duplicate posts with the same normalized text before opening X.
 - Stores drafts, approvals, failures, and publish events in SQLite.
 - Saves pre-publish screenshots under `data/screenshots/`.
@@ -141,9 +141,10 @@ Manual retweet flow:
 /retweet_scout
 ```
 
-The publisher opens the X home timeline in the saved browser session, reads the
-latest visible posts, chooses one random candidate from the first 5 eligible
-tweets, saves a screenshot, and sends it to Telegram.
+The publisher opens X Home in the saved browser session, switches to
+Following/Siguiendo, reads visible posts, filters them through the configured
+PetMed keywords, chooses one random candidate from the first 5 eligible tweets,
+saves a screenshot, and sends it to Telegram.
 
 Telegram then offers:
 
@@ -161,6 +162,30 @@ Approve Quote | Edit Quote | Reject
 
 Quote edits do not call the model API. If retweet or quote publishing fails,
 Telegram receives the failure reason and a Retry button.
+
+Retweet scouting is intentionally narrow by default:
+
+```yaml
+retweets:
+  timeline: following
+  sample_size: 5
+  candidate_scan_limit: 25
+  required_keywords:
+    - pet
+    - dog
+    - cat
+    - mascota
+    - perro
+    - gato
+    - veterinario
+    - vacuna
+    - cuidado
+    - patitas
+```
+
+If `timeline` is `following`, the scout refuses to proceed when it cannot click
+the Following/Siguiendo tab. Use `timeline: home` only if you explicitly want X's
+broader Home/For You behavior.
 
 ## Schedule
 

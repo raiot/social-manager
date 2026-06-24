@@ -27,6 +27,7 @@ import {
   sendRetweetSuccessMessage,
 } from "../lib/telegram";
 import { reviewDraft } from "../lib/review";
+import type { AppConstraints } from "../lib/config";
 
 const once = process.argv.includes("--once");
 
@@ -142,6 +143,8 @@ interface TimelineTweet {
   author?: string;
 }
 
+type RetweetScoutConfig = AppConstraints["retweets"];
+
 function normalizeTweetUrl(href: string): string | undefined {
   const url = new URL(href, "https://x.com");
   const statusMatch = url.pathname.match(/^\/([^/]+)\/status\/(\d+)/);
@@ -151,19 +154,86 @@ function normalizeTweetUrl(href: string): string | undefined {
   return `https://x.com/${statusMatch[1]}/status/${statusMatch[2]}`;
 }
 
-async function collectTimelineTweets(page: Page): Promise<TimelineTweet[]> {
-  await page.goto("https://x.com/home", { waitUntil: "domcontentloaded", timeout: 60000 });
+function normalizeKeywordText(text: string): string {
+  return text
+    .normalize("NFKD")
+    .replace(/\p{Diacritic}/gu, "")
+    .toLowerCase();
+}
+
+function matchesRequiredRetweetKeywords(text: string, keywords: string[]): boolean {
+  if (keywords.length === 0) {
+    return true;
+  }
+  const normalizedText = normalizeKeywordText(text);
+  return keywords.some((keyword) => normalizedText.includes(normalizeKeywordText(keyword)));
+}
+
+async function switchToFollowingTimeline(page: Page): Promise<void> {
+  await page.goto("https://x.com/home?f=live", { waitUntil: "domcontentloaded", timeout: 60000 });
+  await page.waitForTimeout(2000);
+
+  const selectedTabText = await page
+    .locator('[role="tab"][aria-selected="true"]')
+    .first()
+    .innerText({ timeout: 3000 })
+    .catch(() => "");
+  if (/following|siguiendo/i.test(selectedTabText)) {
+    recordEvent(null, "retweet.timeline_selected", { timeline: "following", method: "direct_url" });
+    return;
+  }
+
+  const candidates = [
+    page.getByRole("tab", { name: /following|siguiendo/i }).first(),
+    page.locator('a[href*="f=live"]').first(),
+    page.locator('[role="tab"]').filter({ hasText: /following|siguiendo/i }).first(),
+    page.locator('span').filter({ hasText: /^(Following|Siguiendo)$/i }).first(),
+    page.getByText(/^(Following|Siguiendo)$/i).last(),
+  ];
+
+  for (const candidate of candidates) {
+    if (await candidate.isVisible({ timeout: 5000 }).catch(() => false)) {
+      await candidate.click();
+      await page.waitForTimeout(2500);
+      const activeText = await page
+        .locator('[role="tab"][aria-selected="true"]')
+        .first()
+        .innerText({ timeout: 3000 })
+        .catch(() => "");
+      if (!activeText || /following|siguiendo/i.test(activeText) || page.url().includes("f=live")) {
+        recordEvent(null, "retweet.timeline_selected", { timeline: "following", method: "click" });
+        return;
+      }
+      recordEvent(null, "retweet.timeline_click_rejected", { activeText, url: page.url() });
+      continue;
+    }
+  }
+
+  throw new Error("Could not switch X Home to the Following/Siguiendo timeline even with home?f=live; refusing to scout For You.");
+}
+
+async function openRetweetTimeline(page: Page, config: RetweetScoutConfig): Promise<void> {
+  if (config.timeline === "following") {
+    await switchToFollowingTimeline(page);
+  } else {
+    await page.goto("https://x.com/home", { waitUntil: "domcontentloaded", timeout: 60000 });
+    recordEvent(null, "retweet.timeline_selected", { timeline: "home" });
+  }
+}
+
+async function collectTimelineTweets(page: Page, config: RetweetScoutConfig): Promise<TimelineTweet[]> {
+  await openRetweetTimeline(page, config);
   const articles = page.locator('article[data-testid="tweet"]');
   await articles.first().waitFor({ state: "visible", timeout: 60000 });
 
-  for (let attempt = 0; attempt < 3 && (await articles.count()) < 5; attempt += 1) {
+  for (let attempt = 0; attempt < 3 && (await articles.count()) < config.sample_size; attempt += 1) {
     await page.mouse.wheel(0, 900);
     await page.waitForTimeout(1000);
   }
 
   const tweets: TimelineTweet[] = [];
   const seen = new Set<string>();
-  const count = Math.min(await articles.count(), 20);
+  const count = Math.min(await articles.count(), config.candidate_scan_limit);
 
   for (let index = 0; index < count; index += 1) {
     const article = articles.nth(index);
@@ -181,11 +251,18 @@ async function collectTimelineTweets(page: Page): Promise<TimelineTweet[]> {
         author: lines.slice(0, 2).join(" "),
       };
     });
-    if (!candidate.href || !candidate.text.trim() || /promoted/i.test(candidate.text)) {
+    if (!candidate.href || !candidate.text.trim() || /promoted|promocionado/i.test(candidate.text)) {
       continue;
     }
     const url = normalizeTweetUrl(candidate.href);
     if (!url || seen.has(url) || findPublishedRetweetByUrl(url)) {
+      continue;
+    }
+    if (!matchesRequiredRetweetKeywords(candidate.text, config.required_keywords)) {
+      recordEvent(null, "retweet.candidate_filtered", {
+        reason: "missing_required_keyword",
+        url,
+      });
       continue;
     }
     seen.add(url);
@@ -195,7 +272,7 @@ async function collectTimelineTweets(page: Page): Promise<TimelineTweet[]> {
       text: candidate.text.trim(),
       author: candidate.author || undefined,
     });
-    if (tweets.length >= 5) {
+    if (tweets.length >= config.sample_size) {
       break;
     }
   }
@@ -203,10 +280,11 @@ async function collectTimelineTweets(page: Page): Promise<TimelineTweet[]> {
   return tweets;
 }
 
-async function chooseTimelineTweet(page: Page): Promise<TimelineTweet> {
-  const tweets = await collectTimelineTweets(page);
+async function chooseTimelineTweet(page: Page, config: RetweetScoutConfig): Promise<TimelineTweet> {
+  const tweets = await collectTimelineTweets(page, config);
   if (tweets.length === 0) {
-    throw new Error("No eligible timeline tweets found in the latest visible posts.");
+    const keywordHint = config.required_keywords.length ? " matching the configured PetMed keywords" : "";
+    throw new Error(`No eligible ${config.timeline} timeline tweets found${keywordHint}.`);
   }
   const selected = tweets[Math.floor(Math.random() * tweets.length)];
   if (!selected) {
@@ -363,7 +441,7 @@ async function scoutRetweetRequest(request: RetweetRequest): Promise<void> {
 
   try {
     const page = context.pages()[0] ?? (await context.newPage());
-    const selected = await chooseTimelineTweet(page);
+    const selected = await chooseTimelineTweet(page, constraints.retweets);
     const screenshot = screenshotPath(request.id, "retweet-candidate");
     await page.locator('article[data-testid="tweet"]').nth(selected.index).screenshot({ path: screenshot });
     const updated = setRetweetCandidate(request.id, {
