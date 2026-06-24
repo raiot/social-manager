@@ -7,6 +7,10 @@ export function rootPath(...parts: string[]): string {
   return path.join(projectRoot, ...parts);
 }
 
+export function resolveAppPath(configuredPath: string): string {
+  return path.isAbsolute(configuredPath) ? configuredPath : rootPath(configuredPath);
+}
+
 export function dataPath(...parts: string[]): string {
   return path.join(process.env.SOCIAL_MANAGER_DATA_DIR ?? rootPath("data"), ...parts);
 }

@@ -32,7 +32,7 @@ function fallbackText(input: GenerateInput): string {
     return `Que bonito ver mas conversaciones sobre cuidar mejor a nuestras patitas. En PetMed queremos acompanar ese cuidado con mas orden, calma y carino.`;
   }
 
-  return `Nos emociona construir PetMed para que cuidar a nuestras patitas sea un poquito mas simple: recordatorios, orden y mas calma para las familias que las quieren.`;
+  return `PetMed ayuda a cuidar a nuestras patitas con un poquito mas de calma: recordatorios, vacunas, citas y notas importantes en un solo lugar.`;
 }
 
 export async function generateDraftText(input: GenerateInput): Promise<GenerateResult> {

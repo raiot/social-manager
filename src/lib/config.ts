@@ -28,6 +28,18 @@ const RetweetScoutSchema = z.object({
   required_keywords: z.array(z.string()).default([]),
 });
 
+const BotMascotSchema = z.object({
+  enabled: z.boolean().default(true),
+  success_image_path: z.string().default("assets/bot-mascot/raptor-success.png"),
+  failure_image_path: z.string().default("assets/bot-mascot/raptor-failure.png"),
+  approved_image_path: z.string().default("assets/bot-mascot/raptor-approved-waiting.png"),
+  rejected_image_path: z.string().default("assets/bot-mascot/raptor-rejected.png"),
+  edit_image_path: z.string().default("assets/bot-mascot/raptor-edit.png"),
+  suggest_image_path: z.string().default("assets/bot-mascot/raptor-suggest.png"),
+  retry_image_path: z.string().default("assets/bot-mascot/raptor-retry.png"),
+  scout_image_path: z.string().default("assets/bot-mascot/raptor-scouting.png"),
+});
+
 const ConstraintsSchema = z.object({
   forbidden_topics: z.array(z.string()).default([]),
   forbidden_phrases: z.array(z.string()).default([]),
@@ -36,6 +48,7 @@ const ConstraintsSchema = z.object({
   publishing: PublishingSchema.default({}),
   generation: GenerationSchema.default({}),
   retweets: RetweetScoutSchema.default({}),
+  bot_mascot: BotMascotSchema.default({}),
 });
 
 const ScheduleWindowSchema = z.object({

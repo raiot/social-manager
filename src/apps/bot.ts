@@ -22,7 +22,7 @@ import {
 import { generateDraftText } from "../lib/generator";
 import { loadConstraints } from "../lib/config";
 import { reviewDraft } from "../lib/review";
-import { allowedChatIds, sendApprovalMessage, sendRetweetQuoteApprovalMessage } from "../lib/telegram";
+import { allowedChatIds, sendApprovalMessage, sendMascotMessage, sendRetweetQuoteApprovalMessage } from "../lib/telegram";
 import { requireSecret } from "../lib/secrets";
 
 const token = requireSecret("telegram_bot_token");
@@ -78,22 +78,22 @@ function canChangeRetweet(status: string): boolean {
   return ["pending_approval", "failed", "dry_run_complete"].includes(status);
 }
 
-async function suggestDraft(chat: string, draftId: string, suggestion: string, reply: (text: string) => Promise<unknown>): Promise<void> {
+async function suggestDraft(chat: string, draftId: string, suggestion: string): Promise<void> {
   const draft = getDraft(draftId);
   if (!draft) {
-    await reply("Draft not found. Use the full id from the draft card.");
+    await sendMascotMessage(chat, "rejected", "Draft not found. Use the full id from the draft card.");
     return;
   }
   if (!canEditDraft(draft.status)) {
-    await reply(`Draft ${draft.id} is ${draft.status} and cannot be suggested on.`);
+    await sendMascotMessage(chat, "rejected", `Draft ${draft.id} is ${draft.status} and cannot be suggested on.`);
     return;
   }
   if (!suggestion.trim()) {
-    await reply("Send a suggestion, for example: make it warmer and focus on medication reminders.");
+    await sendMascotMessage(chat, "suggest", "Send a suggestion, for example: make it warmer and focus on medication reminders.");
     return;
   }
 
-  await reply("Generating a new suggestion with the model. Approval will still be required before publishing.");
+  await sendMascotMessage(chat, "suggest", "Generating a new suggestion with the model. Approval will still be required before publishing.");
   const generated = await generateDraftText({
     kind: draft.kind,
     topic: draft.topic ?? "PetMed social post",
@@ -248,7 +248,7 @@ bot.command("retweet_scout", async (ctx) => {
     return;
   }
   const request = createRetweetScoutRequest(String(ctx.chat.id));
-  await ctx.reply(`Retweet scout queued ${request.id}. Publisher will read the latest timeline posts and send a screenshot for approval.`);
+  await sendMascotMessage(String(ctx.chat.id), "scout", `Retweet scout queued ${request.id}. Publisher will read the latest timeline posts and send a screenshot for approval.`);
 });
 
 bot.command("retweets", async (ctx) => {
@@ -283,7 +283,7 @@ bot.command("approve", async (ctx) => {
     return;
   }
   approveDraft(draft.id);
-  await ctx.reply(`Approved ${draft.id}. Publisher will pick it up.`);
+  await sendMascotMessage(String(ctx.chat.id), "approved", `Approved ${draft.id}. Publisher will pick it up.`);
 });
 
 bot.command("reject", async (ctx) => {
@@ -297,7 +297,7 @@ bot.command("reject", async (ctx) => {
     return;
   }
   rejectDraft(draft.id, "rejected from telegram");
-  await ctx.reply(`Rejected ${draft.id}.`);
+  await sendMascotMessage(String(ctx.chat.id), "rejected", `Rejected ${draft.id}.`);
 });
 
 bot.command("retry", async (ctx) => {
@@ -320,7 +320,7 @@ bot.command("retry", async (ctx) => {
     return;
   }
   approveDraft(draft.id);
-  await ctx.reply(`Retry queued for ${draft.id}. Publisher will try again now.`);
+  await sendMascotMessage(String(ctx.chat.id), "retry", `Retry queued for ${draft.id}. Publisher will try again now.`);
 });
 
 bot.command("edit", async (ctx) => {
@@ -341,7 +341,7 @@ bot.command("edit", async (ctx) => {
   }
   const review = reviewDraft({ kind: draft.kind, text, topic: draft.topic ?? undefined, xTargetUrl: draft.x_target_url ?? undefined }, loadConstraints());
   const updated = updateDraftText(draft.id, text, review, review.risk);
-  await ctx.reply("Edited locally. The model API was not called. Approval is required before publishing.");
+  await sendMascotMessage(String(ctx.chat.id), "edit", "Edited locally. The model API was not called. Approval is required before publishing.");
   await sendDraftCard(String(ctx.chat.id), updated.id);
 });
 
@@ -355,7 +355,7 @@ bot.command("suggest", async (ctx) => {
     await ctx.reply("Usage: /suggest full_draft_id topic or angle to expand");
     return;
   }
-  await suggestDraft(String(ctx.chat.id), id, suggestionParts.join(" "), ctx.reply.bind(ctx));
+  await suggestDraft(String(ctx.chat.id), id, suggestionParts.join(" "));
 });
 
 bot.command("quote_retweet", async (ctx) => {
@@ -376,7 +376,7 @@ bot.command("quote_retweet", async (ctx) => {
   }
   const review = reviewDraft({ kind: "post", text, topic: "quote retweet" }, loadConstraints());
   const updated = updateRetweetQuoteText(request.id, text);
-  await ctx.reply("Quote text saved locally. The model API was not called. Approval is required before publishing.");
+  await sendMascotMessage(String(ctx.chat.id), "edit", "Quote text saved locally. The model API was not called. Approval is required before publishing.");
   if (!review.ok) {
     await ctx.reply(`Blocked by constraints:\n${review.issues.join("\n")}`);
   }
@@ -409,14 +409,14 @@ bot.action(/^(approve|reject|edit|suggest|retry):(.+)$/, async (ctx) => {
     }
     approveDraft(draft.id);
     await ctx.answerCbQuery("Approved");
-    await ctx.reply(`Approved ${draft.id}. Publisher will pick it up.`);
+    await sendMascotMessage(id, "approved", `Approved ${draft.id}. Publisher will pick it up.`);
     return;
   }
 
   if (action === "reject") {
     rejectDraft(draft.id, "rejected from telegram button");
     await ctx.answerCbQuery("Rejected");
-    await ctx.reply(`Rejected ${draft.id}.`);
+    await sendMascotMessage(id, "rejected", `Rejected ${draft.id}.`);
     return;
   }
 
@@ -434,7 +434,7 @@ bot.action(/^(approve|reject|edit|suggest|retry):(.+)$/, async (ctx) => {
     }
     approveDraft(draft.id);
     await ctx.answerCbQuery("Retry queued");
-    await ctx.reply(`Retry queued for ${draft.id}. Publisher will try again now.`);
+    await sendMascotMessage(id, "retry", `Retry queued for ${draft.id}. Publisher will try again now.`);
     return;
   }
 
@@ -448,14 +448,14 @@ bot.action(/^(approve|reject|edit|suggest|retry):(.+)$/, async (ctx) => {
     setSetting(`awaiting_edit:${id}`, "");
     setSetting(`awaiting_suggest:${id}`, draft.id);
     await ctx.answerCbQuery("Send suggestion");
-    await ctx.reply(`Send the topic, angle, or detail you want to expand for ${draft.id}. This will call the model and return a new draft for approval.`);
+    await sendMascotMessage(id, "suggest", `Send the topic, angle, or detail you want to expand for ${draft.id}. This will call the model and return a new draft for approval.`);
     return;
   }
 
   setSetting(`awaiting_suggest:${id}`, "");
   setSetting(`awaiting_edit:${id}`, draft.id);
   await ctx.answerCbQuery("Send the edited text");
-  await ctx.reply(`Send the replacement text for ${draft.id} as your next message. It will be checked locally and sent back for approval.`);
+  await sendMascotMessage(id, "edit", `Send the replacement text for ${draft.id} as your next message. It will be checked locally and sent back for approval.`);
 });
 
 bot.action(/^rt:(retweet|quote|approve_quote|reject|retry):(.+)$/, async (ctx) => {
@@ -478,7 +478,7 @@ bot.action(/^rt:(retweet|quote|approve_quote|reject|retry):(.+)$/, async (ctx) =
   if (action === "reject") {
     rejectRetweetRequest(request.id, "rejected from telegram button");
     await ctx.answerCbQuery("Rejected");
-    await ctx.reply(`Rejected retweet request ${request.id}.`);
+    await sendMascotMessage(id, "rejected", `Rejected retweet request ${request.id}.`);
     return;
   }
 
@@ -490,7 +490,7 @@ bot.action(/^rt:(retweet|quote|approve_quote|reject|retry):(.+)$/, async (ctx) =
     }
     setSetting(`awaiting_quote_retweet:${id}`, request.id);
     await ctx.answerCbQuery("Send quote text");
-    await ctx.reply(`Send the quote text for ${request.id}. It will be checked locally and sent back for approval.`);
+    await sendMascotMessage(id, "edit", `Send the quote text for ${request.id}. It will be checked locally and sent back for approval.`);
     return;
   }
 
@@ -502,7 +502,7 @@ bot.action(/^rt:(retweet|quote|approve_quote|reject|retry):(.+)$/, async (ctx) =
     }
     approveRetweetRequest(request.id, "retweet");
     await ctx.answerCbQuery("Retweet approved");
-    await ctx.reply(`Approved retweet ${request.id}. Publisher will pick it up.`);
+    await sendMascotMessage(id, "approved", `Approved retweet ${request.id}. Publisher will pick it up.`);
     return;
   }
 
@@ -525,7 +525,7 @@ bot.action(/^rt:(retweet|quote|approve_quote|reject|retry):(.+)$/, async (ctx) =
     }
     approveRetweetRequest(request.id, "quote", request.quote_text);
     await ctx.answerCbQuery("Quote approved");
-    await ctx.reply(`Approved quote retweet ${request.id}. Publisher will pick it up.`);
+    await sendMascotMessage(id, "approved", `Approved quote retweet ${request.id}. Publisher will pick it up.`);
     return;
   }
 
@@ -538,12 +538,12 @@ bot.action(/^rt:(retweet|quote|approve_quote|reject|retry):(.+)$/, async (ctx) =
     if (!request.action) {
       retryRetweetScoutRequest(request.id);
       await ctx.answerCbQuery("Scout retry queued");
-      await ctx.reply(`Retweet scout retry queued for ${request.id}. Publisher will read the timeline again.`);
+      await sendMascotMessage(id, "scout", `Retweet scout retry queued for ${request.id}. Publisher will read the timeline again.`);
       return;
     }
     approveRetweetRequest(request.id, request.action, request.quote_text ?? undefined);
     await ctx.answerCbQuery("Retry queued");
-    await ctx.reply(`Retry queued for retweet request ${request.id}. Publisher will try again now.`);
+    await sendMascotMessage(id, "retry", `Retry queued for retweet request ${request.id}. Publisher will try again now.`);
   }
 });
 
@@ -553,7 +553,7 @@ bot.on("text", async (ctx) => {
   }
   if (/^\/retweet-scout(@\w+)?\s*$/i.test(ctx.message.text)) {
     const request = createRetweetScoutRequest(String(ctx.chat.id));
-    await ctx.reply(`Retweet scout queued ${request.id}. Publisher will read the latest timeline posts and send a screenshot for approval.`);
+    await sendMascotMessage(String(ctx.chat.id), "scout", `Retweet scout queued ${request.id}. Publisher will read the latest timeline posts and send a screenshot for approval.`);
     return;
   }
   if (/^\/quote-retweet(@\w+)?\s+/i.test(ctx.message.text)) {
@@ -571,7 +571,7 @@ bot.on("text", async (ctx) => {
     }
     const review = reviewDraft({ kind: "post", text, topic: "quote retweet" }, loadConstraints());
     const updated = updateRetweetQuoteText(request.id, text);
-    await ctx.reply("Quote text saved locally. The model API was not called. Approval is required before publishing.");
+    await sendMascotMessage(String(ctx.chat.id), "edit", "Quote text saved locally. The model API was not called. Approval is required before publishing.");
     if (!review.ok) {
       await ctx.reply(`Blocked by constraints:\n${review.issues.join("\n")}`);
     }
@@ -599,7 +599,7 @@ bot.on("text", async (ctx) => {
     }
     const review = reviewDraft({ kind: "post", text: ctx.message.text, topic: "quote retweet" }, loadConstraints());
     const updated = updateRetweetQuoteText(request.id, ctx.message.text);
-    await ctx.reply("Quote text saved locally. The model API was not called. Approval is required before publishing.");
+    await sendMascotMessage(id, "edit", "Quote text saved locally. The model API was not called. Approval is required before publishing.");
     if (!review.ok) {
       await ctx.reply(`Blocked by constraints:\n${review.issues.join("\n")}`);
     }
@@ -625,14 +625,14 @@ bot.on("text", async (ctx) => {
     );
     const updated = updateDraftText(draft.id, ctx.message.text, review, review.risk);
     setSetting(`awaiting_edit:${id}`, "");
-    await ctx.reply("Edited locally. The model API was not called. Approval is required before publishing.");
+    await sendMascotMessage(id, "edit", "Edited locally. The model API was not called. Approval is required before publishing.");
     await sendDraftCard(id, updated.id);
     return;
   }
 
   if (pendingSuggestDraftId) {
     setSetting(`awaiting_suggest:${id}`, "");
-    await suggestDraft(id, pendingSuggestDraftId, ctx.message.text, ctx.reply.bind(ctx));
+    await suggestDraft(id, pendingSuggestDraftId, ctx.message.text);
   }
 });
 

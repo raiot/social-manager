@@ -45,6 +45,8 @@ data/
   browser-profile/      # persistent X session
   poster.sqlite         # drafts, approvals, events
   screenshots/
+assets/
+  bot-mascot/           # default Telegram interaction/status mascot images copied into Docker
 ```
 
 ## First Setup
@@ -237,6 +239,70 @@ publishing:
 ```
 
 In dry-run mode, approved drafts open X, fill the composer, save a screenshot, and mark the draft as `dry_run_complete`.
+
+## Bot Mascot Images
+
+Telegram status and action notifications can include a mascot image. The
+default Docker image includes Raptor assets under:
+
+```text
+assets/bot-mascot/
+  raptor-approved-waiting.png
+  raptor-edit.png
+  raptor-success.png
+  raptor-failure.png
+  raptor-rejected.png
+  raptor-retry.png
+  raptor-scouting.png
+  raptor-suggest.png
+  STYLE.md
+```
+
+Default config:
+
+```yaml
+bot_mascot:
+  enabled: true
+  success_image_path: assets/bot-mascot/raptor-success.png
+  failure_image_path: assets/bot-mascot/raptor-failure.png
+  approved_image_path: assets/bot-mascot/raptor-approved-waiting.png
+  rejected_image_path: assets/bot-mascot/raptor-rejected.png
+  edit_image_path: assets/bot-mascot/raptor-edit.png
+  suggest_image_path: assets/bot-mascot/raptor-suggest.png
+  retry_image_path: assets/bot-mascot/raptor-retry.png
+  scout_image_path: assets/bot-mascot/raptor-scouting.png
+```
+
+To use your own mascot without changing code, put custom PNGs under
+`config/bot-mascot/` and point the config at them:
+
+```yaml
+bot_mascot:
+  enabled: true
+  success_image_path: config/bot-mascot/my-success.png
+  failure_image_path: config/bot-mascot/my-failure.png
+  approved_image_path: config/bot-mascot/my-approved-waiting.png
+  rejected_image_path: config/bot-mascot/my-rejected.png
+  edit_image_path: config/bot-mascot/my-edit.png
+  suggest_image_path: config/bot-mascot/my-suggest.png
+  retry_image_path: config/bot-mascot/my-retry.png
+  scout_image_path: config/bot-mascot/my-scout.png
+```
+
+Paths can be absolute inside the container or relative to `/app`. If an image is
+missing or Telegram rejects the photo, Social Manager falls back to the text
+notification so failures are still visible.
+
+State meanings:
+
+- `approved_image_path`: user approved a draft/retweet and the publisher is waiting to report status.
+- `success_image_path`: the browser publish/retweet finished successfully.
+- `failure_image_path`: the browser publish/retweet failed.
+- `rejected_image_path`: user rejected a draft/retweet.
+- `edit_image_path`: user is editing or saved local edits without model calls.
+- `suggest_image_path`: user requested a model-backed suggestion.
+- `retry_image_path`: failed publish/retweet was queued for retry.
+- `scout_image_path`: retweet timeline scouting was queued.
 
 ## Duplicate Fail-Safe
 

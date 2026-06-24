@@ -108,3 +108,14 @@ retweets:
     - medicamento
     - cuidado
     - patitas
+
+bot_mascot:
+  enabled: true
+  success_image_path: assets/bot-mascot/raptor-success.png
+  failure_image_path: assets/bot-mascot/raptor-failure.png
+  approved_image_path: assets/bot-mascot/raptor-approved-waiting.png
+  rejected_image_path: assets/bot-mascot/raptor-rejected.png
+  edit_image_path: assets/bot-mascot/raptor-edit.png
+  suggest_image_path: assets/bot-mascot/raptor-suggest.png
+  retry_image_path: assets/bot-mascot/raptor-retry.png
+  scout_image_path: assets/bot-mascot/raptor-scouting.png
