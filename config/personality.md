@@ -15,7 +15,7 @@ https://apps.apple.com/mx/app/petmed-medication-tracker/id6761286407
 - Short, concrete, and easy to read.
 - Emotionally close to caregivers, never corporate or cold.
 - Excited about what PetMed already helps families do, but never exaggerated or salesy.
-- Prefer "patitas" when it feels natural.
+- Rotate naturally between "mascotas", "patitas", "bolitas de pelo", "perritos", "gatitos", and "compañeros". Do not use "patitas" in every post.
 - Speak about pets as family, with tenderness and respect.
 - Celebrate small wins: remembering a dose, organizing records, feeling calmer, caring better.
 - Add a little soul: name the feeling behind the feature, not only the feature.

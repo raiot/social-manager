@@ -31,6 +31,17 @@ export function approvalChatId(configured?: string): string | undefined {
   return configured?.trim() || readSecret("telegram_approval_chat_id") || allowedChatIds()[0];
 }
 
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function requireTelegramMessageId(json: TelegramMessageResponse, response: Response): number {
+  if (!json.ok || !json.result) {
+    throw new Error(`Telegram send failed: ${json.description ?? response.statusText}`);
+  }
+  return json.result.message_id;
+}
+
 export function formatDraftMessage(draft: Draft, review: ReviewResult): string {
   const status = review.ok ? "passed" : "blocked";
   const target = draft.kind === "reply" ? `\nTarget: ${draft.x_target_url ?? "missing"}` : "";
@@ -99,7 +110,7 @@ function mascotImagePath(kind: MascotMessageKind): string | undefined {
   return fs.existsSync(imagePath) ? imagePath : undefined;
 }
 
-async function sendTelegramMessage(chatId: string, text: string, replyMarkup?: TelegramReplyMarkup): Promise<void> {
+async function sendTelegramMessage(chatId: string, text: string, replyMarkup?: TelegramReplyMarkup): Promise<number> {
   const token = requireSecret("telegram_bot_token");
   const response = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
     method: "POST",
@@ -111,9 +122,7 @@ async function sendTelegramMessage(chatId: string, text: string, replyMarkup?: T
     }),
   });
   const json = (await response.json()) as TelegramMessageResponse;
-  if (!json.ok) {
-    throw new Error(`Telegram send failed: ${json.description ?? response.statusText}`);
-  }
+  return requireTelegramMessageId(json, response);
 }
 
 export async function sendMascotMessage(chatId: string, kind: MascotMessageKind, text: string, replyMarkup?: TelegramReplyMarkup): Promise<void> {
@@ -132,16 +141,24 @@ export async function sendMascotMessage(chatId: string, kind: MascotMessageKind,
     form.append("reply_markup", JSON.stringify(replyMarkup));
   }
 
-  const response = await fetch(`https://api.telegram.org/bot${token}/sendPhoto`, {
-    method: "POST",
-    body: form,
-  });
-  const json = (await response.json()) as TelegramMessageResponse;
-  if (json.ok) {
+  let photoError: unknown;
+  try {
+    const response = await fetch(`https://api.telegram.org/bot${token}/sendPhoto`, {
+      method: "POST",
+      body: form,
+    });
+    const json = (await response.json()) as TelegramMessageResponse;
+    requireTelegramMessageId(json, response);
     return;
+  } catch (error) {
+    photoError = error;
   }
 
-  await sendTelegramMessage(chatId, text, replyMarkup);
+  try {
+    await sendTelegramMessage(chatId, text, replyMarkup);
+  } catch (textError) {
+    throw new Error(`Telegram send failed; photo: ${errorMessage(photoError)}; text: ${errorMessage(textError)}`);
+  }
 }
 
 export async function sendPublishSuccessMessage(chatId: string, draft: Draft): Promise<void> {
@@ -175,6 +192,20 @@ export async function sendPublishFailureMessage(chatId: string, draft: Draft, re
         ],
       ],
     },
+  );
+}
+
+export async function sendPublishUncertainMessage(chatId: string, draft: Draft, reason: string): Promise<void> {
+  await sendMascotMessage(
+    chatId,
+    "failure",
+    [
+      `Publish outcome needs review for ${draft.id}`,
+      "",
+      `Reason: ${reason.slice(0, 700)}`,
+      "",
+      "The browser may have clicked Post. Check X manually before retrying to avoid a duplicate.",
+    ].join("\n"),
   );
 }
 
@@ -226,32 +257,39 @@ export async function sendRetweetCandidateMessage(chatId: string, request: Retwe
   if (!request.screenshot_path) {
     throw new Error("Retweet request is missing screenshot_path.");
   }
+  const caption = formatRetweetCandidateCaption(request);
+  const replyMarkup = {
+    inline_keyboard: [
+      [
+        { text: "Retweet", callback_data: `rt:retweet:${request.id}` },
+        { text: "Quote", callback_data: `rt:quote:${request.id}` },
+        { text: "Reject", callback_data: `rt:reject:${request.id}` },
+      ],
+    ],
+  };
   const form = new FormData();
   form.append("chat_id", chatId);
-  form.append("caption", formatRetweetCandidateCaption(request));
+  form.append("caption", caption);
   form.append("photo", new Blob([fs.readFileSync(request.screenshot_path)], { type: "image/png" }), "retweet-candidate.png");
-  form.append(
-    "reply_markup",
-    JSON.stringify({
-      inline_keyboard: [
-        [
-          { text: "Retweet", callback_data: `rt:retweet:${request.id}` },
-          { text: "Quote", callback_data: `rt:quote:${request.id}` },
-          { text: "Reject", callback_data: `rt:reject:${request.id}` },
-        ],
-      ],
-    }),
-  );
+  form.append("reply_markup", JSON.stringify(replyMarkup));
 
-  const response = await fetch(`https://api.telegram.org/bot${token}/sendPhoto`, {
-    method: "POST",
-    body: form,
-  });
-  const json = (await response.json()) as TelegramMessageResponse;
-  if (!json.ok || !json.result) {
-    throw new Error(`Telegram send failed: ${json.description ?? response.statusText}`);
+  let photoError: unknown;
+  try {
+    const response = await fetch(`https://api.telegram.org/bot${token}/sendPhoto`, {
+      method: "POST",
+      body: form,
+    });
+    const json = (await response.json()) as TelegramMessageResponse;
+    return requireTelegramMessageId(json, response);
+  } catch (error) {
+    photoError = error;
   }
-  return json.result.message_id;
+
+  try {
+    return await sendTelegramMessage(chatId, caption, replyMarkup);
+  } catch (textError) {
+    throw new Error(`Telegram send failed; photo: ${errorMessage(photoError)}; text: ${errorMessage(textError)}`);
+  }
 }
 
 export async function sendRetweetQuoteApprovalMessage(chatId: string, request: RetweetRequest, review: ReviewResult): Promise<number> {
@@ -272,31 +310,19 @@ export async function sendRetweetQuoteApprovalMessage(chatId: string, request: R
     form.append("caption", formatRetweetQuoteCaption(request, review));
     form.append("photo", new Blob([fs.readFileSync(request.screenshot_path)], { type: "image/png" }), "quote-retweet.png");
     form.append("reply_markup", JSON.stringify(replyMarkup));
-    const response = await fetch(`https://api.telegram.org/bot${token}/sendPhoto`, {
-      method: "POST",
-      body: form,
-    });
-    const json = (await response.json()) as TelegramMessageResponse;
-    if (!json.ok || !json.result) {
-      throw new Error(`Telegram send failed: ${json.description ?? response.statusText}`);
+    try {
+      const response = await fetch(`https://api.telegram.org/bot${token}/sendPhoto`, {
+        method: "POST",
+        body: form,
+      });
+      const json = (await response.json()) as TelegramMessageResponse;
+      return requireTelegramMessageId(json, response);
+    } catch {
+      return sendTelegramMessage(chatId, formatRetweetQuoteCaption(request, review), replyMarkup);
     }
-    return json.result.message_id;
   }
 
-  const response = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      chat_id: chatId,
-      text: formatRetweetQuoteCaption(request, review),
-      reply_markup: replyMarkup,
-    }),
-  });
-  const json = (await response.json()) as TelegramMessageResponse;
-  if (!json.ok || !json.result) {
-    throw new Error(`Telegram send failed: ${json.description ?? response.statusText}`);
-  }
-  return json.result.message_id;
+  return sendTelegramMessage(chatId, formatRetweetQuoteCaption(request, review), replyMarkup);
 }
 
 export async function sendRetweetSuccessMessage(chatId: string, request: RetweetRequest): Promise<void> {
@@ -335,15 +361,23 @@ export async function sendRetweetFailureMessage(chatId: string, request: Retweet
   );
 }
 
+export async function sendRetweetUncertainMessage(chatId: string, request: RetweetRequest, reason: string): Promise<void> {
+  await sendMascotMessage(
+    chatId,
+    "failure",
+    [
+      `Retweet outcome needs review for ${request.id}`,
+      request.tweet_url ? `URL: ${request.tweet_url}` : undefined,
+      "",
+      `Reason: ${reason.slice(0, 700)}`,
+      "",
+      "The browser may have clicked the publish control. Check X manually before retrying.",
+    ]
+      .filter((line) => line !== undefined)
+      .join("\n"),
+  );
+}
+
 export async function sendTelegramText(chatId: string, text: string): Promise<void> {
-  const token = requireSecret("telegram_bot_token");
-  const response = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ chat_id: chatId, text }),
-  });
-  const json = (await response.json()) as TelegramMessageResponse;
-  if (!json.ok) {
-    throw new Error(`Telegram send failed: ${json.description ?? response.statusText}`);
-  }
+  await sendTelegramMessage(chatId, text);
 }

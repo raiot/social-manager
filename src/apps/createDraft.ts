@@ -1,4 +1,4 @@
-import { createDraft, setDraftTelegramMessage } from "../lib/db";
+import { createDraft, recordEvent, setDraftTelegramMessage } from "../lib/db";
 import { generateDraftText } from "../lib/generator";
 import { loadConstraints, loadSchedule } from "../lib/config";
 import { reviewDraft } from "../lib/review";
@@ -26,8 +26,14 @@ async function main(): Promise<void> {
 
   const chatId = approvalChatId(loadSchedule().approval_chat_id);
   if (chatId) {
-    const messageId = await sendApprovalMessage(chatId, draft, review);
-    setDraftTelegramMessage(draft.id, chatId, messageId);
+    try {
+      const messageId = await sendApprovalMessage(chatId, draft, review);
+      setDraftTelegramMessage(draft.id, chatId, messageId);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      recordEvent(draft.id, "draft.approval_delivery_failed", { reason, source: "manual" });
+      throw error;
+    }
   }
 
   console.log(`created draft ${draft.id} (${review.ok ? "passed" : "blocked"})`);

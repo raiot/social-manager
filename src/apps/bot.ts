@@ -1,21 +1,25 @@
 import { Telegraf } from "telegraf";
+import { randomUUID } from "node:crypto";
 import {
   approveDraft,
   approveRetweetRequest,
   createDraft,
   createRetweetScoutRequest,
   getDraft,
+  getLatestJobForEntity,
   getRetweetRequest,
   getSetting,
   isPaused,
   listDrafts,
   listRetweetRequests,
-  rejectDraft,
-  rejectRetweetRequest,
+  recordEvent,
+  rejectDraftIfNeeded,
+  rejectRetweetRequestIfNeeded,
   retryRetweetScoutRequest,
   setDraftTelegramMessage,
   setRetweetTelegramMessage,
   setSetting,
+  telegramNotificationSummary,
   updateDraftText,
   updateRetweetQuoteText,
 } from "../lib/db";
@@ -23,19 +27,32 @@ import { generateDraftText } from "../lib/generator";
 import { loadConstraints } from "../lib/config";
 import { reviewDraft } from "../lib/review";
 import { allowedChatIds, sendApprovalMessage, sendMascotMessage, sendRetweetQuoteApprovalMessage } from "../lib/telegram";
+import { drainTelegramNotifications } from "../lib/telegramNotifications";
 import { requireSecret } from "../lib/secrets";
+import {
+  referenceHash,
+  resolveDraftReference,
+  resolveRetweetReference,
+  shortId,
+  splitReferenceAndRemainder,
+  type ReferenceResolution,
+} from "../lib/draftRefs";
+import type { Draft, RetweetRequest } from "../lib/db";
 
 const token = requireSecret("telegram_bot_token");
 const allowedChats = new Set(allowedChatIds());
 const bot = new Telegraf(token);
+const notificationWorkerId = `bot-${process.pid}-${randomUUID().slice(0, 8)}`;
+const notificationLeaseMs = 2 * 60 * 1000;
+let notificationDrainActive = false;
 const telegramCommands = [
   { command: "start", description: "Show help and current commands" },
   { command: "status", description: "Show pause, dry-run, publish, and reply mode" },
   { command: "draft", description: "Create a post draft from a topic" },
   { command: "reply", description: "Create a reply draft for an X URL" },
   { command: "queue", description: "List active post/reply drafts" },
-  { command: "approve", description: "Approve a draft by full id" },
-  { command: "reject", description: "Reject a draft by full id" },
+  { command: "approve", description: "Approve a draft by id" },
+  { command: "reject", description: "Reject a draft by id" },
   { command: "edit", description: "Edit a draft locally without calling the model" },
   { command: "suggest", description: "Ask the model for a new draft version" },
   { command: "retry", description: "Retry a failed publish" },
@@ -66,10 +83,6 @@ function requireAllowed(ctx: { chat?: { id: number | string }; reply: (text: str
   return true;
 }
 
-function shortId(id: string): string {
-  return id.slice(0, 8);
-}
-
 function canEditDraft(status: string): boolean {
   return ["pending_approval", "approved", "failed", "dry_run_complete"].includes(status);
 }
@@ -78,10 +91,112 @@ function canChangeRetweet(status: string): boolean {
   return ["pending_approval", "failed", "dry_run_complete"].includes(status);
 }
 
+function draftFromResolution(resolution: ReferenceResolution<Draft>): Draft | undefined {
+  return resolution.item;
+}
+
+function retweetFromResolution(resolution: ReferenceResolution<RetweetRequest>): RetweetRequest | undefined {
+  return resolution.item;
+}
+
+function recordReferenceMiss(kind: "draft" | "retweet", action: string, resolution: ReferenceResolution<unknown>): void {
+  recordEvent(null, `bot.${kind}_reference_miss`, {
+    action,
+    reason: resolution.reason ?? "unknown",
+    referenceHash: referenceHash(resolution.reference),
+    referenceLength: resolution.reference?.length ?? 0,
+  });
+}
+
+function formatActionError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function draftQueueStatus(draft: Draft): string {
+  const job = getLatestJobForEntity("publish_draft", draft.id);
+  if (!job) {
+    return draft.status === "approved" || draft.status === "publishing" ? `${draft.status}/missing_job` : draft.status;
+  }
+  return `${draft.status}/${job.status}`;
+}
+
+function retweetQueueStatus(request: RetweetRequest): string {
+  const type = request.status === "scout_requested" || !request.action ? "scout_retweet" : "publish_retweet";
+  const job = getLatestJobForEntity(type, request.id) ?? getLatestJobForEntity("publish_retweet", request.id) ?? getLatestJobForEntity("scout_retweet", request.id);
+  if (!job) {
+    return request.status === "approved" || request.status === "publishing" || request.status === "scout_requested" ? `${request.status}/missing_job` : request.status;
+  }
+  return `${request.status}/${job.status}`;
+}
+
+function activeDraftHint(limit = 5): string {
+  const drafts = listDrafts(["pending_approval", "approved", "publishing", "failed", "dry_run_complete", "publish_uncertain"], limit);
+  if (drafts.length === 0) {
+    return "No active drafts are currently visible in /queue.";
+  }
+  return `Active drafts: ${drafts.map((draft) => `${shortId(draft.id)} ${draftQueueStatus(draft)} ${draft.kind}`).join(", ")}`;
+}
+
+function draftNotFoundMessage(error?: string): string {
+  return `${error ?? "Draft not found. Use /queue and choose an active id."}\n\n${activeDraftHint()}`;
+}
+
+async function drainPendingTelegramNotifications(): Promise<void> {
+  if (notificationDrainActive) {
+    return;
+  }
+  notificationDrainActive = true;
+  try {
+    const result = await drainTelegramNotifications(notificationWorkerId, notificationLeaseMs, 3);
+    if (result.recovered || result.sent || result.requeued || result.failed) {
+      recordEvent(null, "telegram_notification.drain", { label: "bot", ...result });
+    }
+  } catch (error) {
+    const reason = formatActionError(error);
+    recordEvent(null, "telegram_notification.drain_failed", { label: "bot", reason });
+    console.error(`telegram notification drain failed: ${reason}`);
+  } finally {
+    notificationDrainActive = false;
+  }
+}
+
+async function approveDraftAndNotify(chat: string, draft: Draft, kind: "approved" | "retry" = "approved"): Promise<void> {
+  try {
+    const updated = approveDraft(draft.id);
+    await sendMascotMessage(chat, kind, `${kind === "retry" ? "Retry queued" : "Approved queued"} ${shortId(updated.id)} (${draftQueueStatus(updated)}). Publisher will pick it up.`);
+  } catch (error) {
+    const reason = formatActionError(error);
+    recordEvent(draft.id, "bot.draft_approve_failed", { reason });
+    await sendMascotMessage(chat, "failure", reason);
+  }
+}
+
+async function approveRetweetAndNotify(
+  chat: string,
+  request: RetweetRequest,
+  action: "retweet" | "quote",
+  kind: "approved" | "retry" = "approved",
+): Promise<void> {
+  try {
+    const updated = approveRetweetRequest(request.id, action, request.quote_text ?? undefined);
+    await sendMascotMessage(
+      chat,
+      kind,
+      `${kind === "retry" ? "Retry queued" : "Approved queued"} retweet request ${shortId(updated.id)} (${retweetQueueStatus(updated)}). Publisher will pick it up.`,
+    );
+  } catch (error) {
+    const reason = formatActionError(error);
+    recordEvent(null, "bot.retweet_approve_failed", { requestId: request.id, reason });
+    await sendMascotMessage(chat, "failure", reason);
+  }
+}
+
 async function suggestDraft(chat: string, draftId: string, suggestion: string): Promise<void> {
-  const draft = getDraft(draftId);
+  const resolution = resolveDraftReference(draftId);
+  const draft = draftFromResolution(resolution);
   if (!draft) {
-    await sendMascotMessage(chat, "rejected", "Draft not found. Use the full id from the draft card.");
+    recordReferenceMiss("draft", "suggest", resolution);
+    await sendMascotMessage(chat, "rejected", draftNotFoundMessage(resolution.error));
     return;
   }
   if (!canEditDraft(draft.status)) {
@@ -146,8 +261,14 @@ async function createAndSendDraft(chat: string, kind: "post" | "reply", topic: s
     telegramChatId: chat,
   });
 
-  const messageId = await sendApprovalMessage(chat, draft, review);
-  setDraftTelegramMessage(draft.id, chat, messageId);
+  try {
+    const messageId = await sendApprovalMessage(chat, draft, review);
+    setDraftTelegramMessage(draft.id, chat, messageId);
+  } catch (error) {
+    const reason = formatActionError(error);
+    recordEvent(draft.id, "draft.approval_delivery_failed", { reason, source: "telegram" });
+    throw error;
+  }
 }
 
 bot.start(async (ctx) => {
@@ -180,12 +301,14 @@ bot.command("status", async (ctx) => {
     return;
   }
   const constraints = loadConstraints();
+  const notifications = telegramNotificationSummary();
   await ctx.reply(
     [
       `Paused: ${isPaused() ? "yes" : "no"}`,
       `Dry run: ${constraints.publishing.dry_run ? "yes" : "no"}`,
       `Publish enabled: ${constraints.publishing.publish_enabled ? "yes" : "no"}`,
       `Replies enabled: ${constraints.publishing.allow_replies ? "yes" : "no"}`,
+      `Telegram notifications: queued:${notifications.queued} sending:${notifications.sending} failed:${notifications.failed} expired:${notifications.expired}`,
     ].join("\n"),
   );
 });
@@ -231,14 +354,14 @@ bot.command("queue", async (ctx) => {
   if (!requireAllowed(ctx)) {
     return;
   }
-  const drafts = listDrafts(["pending_approval", "approved", "failed", "dry_run_complete"], 12);
+  const drafts = listDrafts(["pending_approval", "approved", "publishing", "failed", "dry_run_complete", "publish_uncertain"], 12);
   if (!drafts.length) {
     await ctx.reply("No active drafts.");
     return;
   }
   await ctx.reply(
     drafts
-      .map((draft) => `${shortId(draft.id)} ${draft.status} ${draft.kind}: ${draft.text.slice(0, 80).replace(/\s+/g, " ")}`)
+      .map((draft) => `${shortId(draft.id)} ${draftQueueStatus(draft)} ${draft.kind}: ${draft.text.slice(0, 80).replace(/\s+/g, " ")}`)
       .join("\n"),
   );
 });
@@ -248,21 +371,21 @@ bot.command("retweet_scout", async (ctx) => {
     return;
   }
   const request = createRetweetScoutRequest(String(ctx.chat.id));
-  await sendMascotMessage(String(ctx.chat.id), "scout", `Retweet scout queued ${request.id}. Publisher will read the latest timeline posts and send a screenshot for approval.`);
+  await sendMascotMessage(String(ctx.chat.id), "scout", `Retweet scout queued ${shortId(request.id)} (${retweetQueueStatus(request)}). Publisher will read the latest timeline posts and send a screenshot for approval.`);
 });
 
 bot.command("retweets", async (ctx) => {
   if (!requireAllowed(ctx)) {
     return;
   }
-  const requests = listRetweetRequests(["scout_requested", "pending_approval", "approved", "failed", "dry_run_complete"], 12);
+  const requests = listRetweetRequests(["scout_requested", "pending_approval", "approved", "publishing", "failed", "dry_run_complete", "publish_uncertain"], 12);
   if (!requests.length) {
     await ctx.reply("No active retweet requests.");
     return;
   }
   await ctx.reply(
     requests
-      .map((request) => `${shortId(request.id)} ${request.status} ${request.action ?? "candidate"}: ${(request.tweet_text ?? request.tweet_url ?? "").slice(0, 80).replace(/\s+/g, " ")}`)
+      .map((request) => `${shortId(request.id)} ${retweetQueueStatus(request)} ${request.action ?? "candidate"}: ${(request.tweet_text ?? request.tweet_url ?? "").slice(0, 80).replace(/\s+/g, " ")}`)
       .join("\n"),
   );
 });
@@ -272,9 +395,11 @@ bot.command("approve", async (ctx) => {
     return;
   }
   const id = ctx.message.text.replace(/^\/approve(@\w+)?\s*/i, "").trim();
-  const draft = getDraft(id);
+  const resolution = resolveDraftReference(id);
+  const draft = draftFromResolution(resolution);
   if (!draft) {
-    await ctx.reply("Draft not found. Use the full id from the draft card.");
+    recordReferenceMiss("draft", "approve_command", resolution);
+    await ctx.reply(draftNotFoundMessage(resolution.error));
     return;
   }
   const review = reviewDraft({ kind: draft.kind, text: draft.text, topic: draft.topic ?? undefined, xTargetUrl: draft.x_target_url ?? undefined }, loadConstraints());
@@ -282,8 +407,7 @@ bot.command("approve", async (ctx) => {
     await ctx.reply(`Blocked by constraints:\n${review.issues.join("\n")}`);
     return;
   }
-  approveDraft(draft.id);
-  await sendMascotMessage(String(ctx.chat.id), "approved", `Approved ${draft.id}. Publisher will pick it up.`);
+  await approveDraftAndNotify(String(ctx.chat.id), draft);
 });
 
 bot.command("reject", async (ctx) => {
@@ -291,12 +415,18 @@ bot.command("reject", async (ctx) => {
     return;
   }
   const id = ctx.message.text.replace(/^\/reject(@\w+)?\s*/i, "").trim();
-  const draft = getDraft(id);
+  const resolution = resolveDraftReference(id);
+  const draft = draftFromResolution(resolution);
   if (!draft) {
-    await ctx.reply("Draft not found. Use the full id from the draft card.");
+    recordReferenceMiss("draft", "reject_command", resolution);
+    await ctx.reply(draftNotFoundMessage(resolution.error));
     return;
   }
-  rejectDraft(draft.id, "rejected from telegram");
+  const rejection = rejectDraftIfNeeded(draft.id, "rejected from telegram");
+  if (!rejection.changed) {
+    await ctx.reply(`Draft ${draft.id} is already rejected.`);
+    return;
+  }
   await sendMascotMessage(String(ctx.chat.id), "rejected", `Rejected ${draft.id}.`);
 });
 
@@ -305,9 +435,11 @@ bot.command("retry", async (ctx) => {
     return;
   }
   const id = ctx.message.text.replace(/^\/retry(@\w+)?\s*/i, "").trim();
-  const draft = getDraft(id);
+  const resolution = resolveDraftReference(id);
+  const draft = draftFromResolution(resolution);
   if (!draft) {
-    await ctx.reply("Draft not found. Use the full id from the draft card.");
+    recordReferenceMiss("draft", "retry_command", resolution);
+    await ctx.reply(draftNotFoundMessage(resolution.error));
     return;
   }
   if (draft.status !== "failed") {
@@ -319,8 +451,7 @@ bot.command("retry", async (ctx) => {
     await ctx.reply(`Blocked by constraints:\n${review.issues.join("\n")}`);
     return;
   }
-  approveDraft(draft.id);
-  await sendMascotMessage(String(ctx.chat.id), "retry", `Retry queued for ${draft.id}. Publisher will try again now.`);
+  await approveDraftAndNotify(String(ctx.chat.id), draft, "retry");
 });
 
 bot.command("edit", async (ctx) => {
@@ -328,11 +459,16 @@ bot.command("edit", async (ctx) => {
     return;
   }
   const rest = ctx.message.text.replace(/^\/edit(@\w+)?\s*/i, "").trim();
-  const [id, ...textParts] = rest.split(/\s+/);
-  const text = textParts.join(" ").trim();
-  const draft = id ? getDraft(id) : undefined;
-  if (!draft || !text) {
-    await ctx.reply("Usage: /edit full_draft_id new text");
+  const { reference, remainder: text } = splitReferenceAndRemainder(rest);
+  if (!reference || !text) {
+    await ctx.reply("Usage: /edit draft_id new text");
+    return;
+  }
+  const resolution = resolveDraftReference(reference);
+  const draft = draftFromResolution(resolution);
+  if (!draft) {
+    recordReferenceMiss("draft", "edit_command", resolution);
+    await ctx.reply(draftNotFoundMessage(resolution.error));
     return;
   }
   if (!canEditDraft(draft.status)) {
@@ -350,12 +486,12 @@ bot.command("suggest", async (ctx) => {
     return;
   }
   const rest = ctx.message.text.replace(/^\/suggest(@\w+)?\s*/i, "").trim();
-  const [id, ...suggestionParts] = rest.split(/\s+/);
-  if (!id || suggestionParts.length === 0) {
-    await ctx.reply("Usage: /suggest full_draft_id topic or angle to expand");
+  const { reference, remainder: suggestion } = splitReferenceAndRemainder(rest);
+  if (!reference || !suggestion) {
+    await ctx.reply("Usage: /suggest draft_id topic or angle to expand");
     return;
   }
-  await suggestDraft(String(ctx.chat.id), id, suggestionParts.join(" "));
+  await suggestDraft(String(ctx.chat.id), reference, suggestion);
 });
 
 bot.command("quote_retweet", async (ctx) => {
@@ -363,10 +499,13 @@ bot.command("quote_retweet", async (ctx) => {
     return;
   }
   const rest = ctx.message.text.replace(/^\/quote[-_]retweet(@\w+)?\s*/i, "").trim();
-  const [id, ...textParts] = rest.split(/\s+/);
-  const text = textParts.join(" ").trim();
-  const request = id ? getRetweetRequest(id) : undefined;
+  const { reference, remainder: text } = splitReferenceAndRemainder(rest);
+  const resolution = resolveRetweetReference(reference ?? "");
+  const request = retweetFromResolution(resolution);
   if (!request || !text) {
+    if (!request) {
+      recordReferenceMiss("retweet", "quote_retweet_command", resolution);
+    }
     await ctx.reply("Usage: /quote-retweet full_retweet_id comment");
     return;
   }
@@ -394,9 +533,12 @@ bot.action(/^(approve|reject|edit|suggest|retry):(.+)$/, async (ctx) => {
     await ctx.answerCbQuery("Invalid action");
     return;
   }
-  const draft = getDraft(draftId);
+  const resolution = resolveDraftReference(draftId);
+  const draft = draftFromResolution(resolution);
   if (!draft) {
-    await ctx.answerCbQuery("Draft not found");
+    recordReferenceMiss("draft", `${action}_callback`, resolution);
+    await ctx.answerCbQuery("Draft not found. Use /queue.");
+    await ctx.reply(draftNotFoundMessage(resolution.error));
     return;
   }
 
@@ -407,14 +549,17 @@ bot.action(/^(approve|reject|edit|suggest|retry):(.+)$/, async (ctx) => {
       await ctx.reply(`Blocked by constraints:\n${review.issues.join("\n")}`);
       return;
     }
-    approveDraft(draft.id);
-    await ctx.answerCbQuery("Approved");
-    await sendMascotMessage(id, "approved", `Approved ${draft.id}. Publisher will pick it up.`);
+    await ctx.answerCbQuery("Processing");
+    await approveDraftAndNotify(id, draft);
     return;
   }
 
   if (action === "reject") {
-    rejectDraft(draft.id, "rejected from telegram button");
+    const rejection = rejectDraftIfNeeded(draft.id, "rejected from telegram button");
+    if (!rejection.changed) {
+      await ctx.answerCbQuery("Already rejected");
+      return;
+    }
     await ctx.answerCbQuery("Rejected");
     await sendMascotMessage(id, "rejected", `Rejected ${draft.id}.`);
     return;
@@ -432,9 +577,8 @@ bot.action(/^(approve|reject|edit|suggest|retry):(.+)$/, async (ctx) => {
       await ctx.reply(`Blocked by constraints:\n${review.issues.join("\n")}`);
       return;
     }
-    approveDraft(draft.id);
-    await ctx.answerCbQuery("Retry queued");
-    await sendMascotMessage(id, "retry", `Retry queued for ${draft.id}. Publisher will try again now.`);
+    await ctx.answerCbQuery("Processing");
+    await approveDraftAndNotify(id, draft, "retry");
     return;
   }
 
@@ -469,14 +613,21 @@ bot.action(/^rt:(retweet|quote|approve_quote|reject|retry):(.+)$/, async (ctx) =
     await ctx.answerCbQuery("Invalid action");
     return;
   }
-  const request = getRetweetRequest(requestId);
+  const resolution = resolveRetweetReference(requestId);
+  const request = retweetFromResolution(resolution);
   if (!request) {
-    await ctx.answerCbQuery("Retweet not found");
+    recordReferenceMiss("retweet", `${action}_callback`, resolution);
+    await ctx.answerCbQuery("Retweet not found. Use /retweets.");
+    await ctx.reply(resolution.error ?? "Retweet request not found. Use /retweets and choose an active id.");
     return;
   }
 
   if (action === "reject") {
-    rejectRetweetRequest(request.id, "rejected from telegram button");
+    const rejection = rejectRetweetRequestIfNeeded(request.id, "rejected from telegram button");
+    if (!rejection.changed) {
+      await ctx.answerCbQuery("Already rejected");
+      return;
+    }
     await ctx.answerCbQuery("Rejected");
     await sendMascotMessage(id, "rejected", `Rejected retweet request ${request.id}.`);
     return;
@@ -500,9 +651,8 @@ bot.action(/^rt:(retweet|quote|approve_quote|reject|retry):(.+)$/, async (ctx) =
       await ctx.reply(`Retweet request ${request.id} is ${request.status} and cannot be approved.`);
       return;
     }
-    approveRetweetRequest(request.id, "retweet");
-    await ctx.answerCbQuery("Retweet approved");
-    await sendMascotMessage(id, "approved", `Approved retweet ${request.id}. Publisher will pick it up.`);
+    await ctx.answerCbQuery("Processing");
+    await approveRetweetAndNotify(id, request, "retweet");
     return;
   }
 
@@ -523,9 +673,8 @@ bot.action(/^rt:(retweet|quote|approve_quote|reject|retry):(.+)$/, async (ctx) =
       await ctx.reply(`Blocked by constraints:\n${review.issues.join("\n")}`);
       return;
     }
-    approveRetweetRequest(request.id, "quote", request.quote_text);
-    await ctx.answerCbQuery("Quote approved");
-    await sendMascotMessage(id, "approved", `Approved quote retweet ${request.id}. Publisher will pick it up.`);
+    await ctx.answerCbQuery("Processing");
+    await approveRetweetAndNotify(id, request, "quote");
     return;
   }
 
@@ -536,14 +685,13 @@ bot.action(/^rt:(retweet|quote|approve_quote|reject|retry):(.+)$/, async (ctx) =
       return;
     }
     if (!request.action) {
-      retryRetweetScoutRequest(request.id);
+      const updated = retryRetweetScoutRequest(request.id);
       await ctx.answerCbQuery("Scout retry queued");
-      await sendMascotMessage(id, "scout", `Retweet scout retry queued for ${request.id}. Publisher will read the timeline again.`);
+      await sendMascotMessage(id, "scout", `Retweet scout retry queued for ${shortId(updated.id)} (${retweetQueueStatus(updated)}). Publisher will read the timeline again.`);
       return;
     }
-    approveRetweetRequest(request.id, request.action, request.quote_text ?? undefined);
-    await ctx.answerCbQuery("Retry queued");
-    await sendMascotMessage(id, "retry", `Retry queued for retweet request ${request.id}. Publisher will try again now.`);
+    await ctx.answerCbQuery("Processing");
+    await approveRetweetAndNotify(id, request, request.action, "retry");
   }
 });
 
@@ -553,15 +701,18 @@ bot.on("text", async (ctx) => {
   }
   if (/^\/retweet-scout(@\w+)?\s*$/i.test(ctx.message.text)) {
     const request = createRetweetScoutRequest(String(ctx.chat.id));
-    await sendMascotMessage(String(ctx.chat.id), "scout", `Retweet scout queued ${request.id}. Publisher will read the latest timeline posts and send a screenshot for approval.`);
+    await sendMascotMessage(String(ctx.chat.id), "scout", `Retweet scout queued ${shortId(request.id)} (${retweetQueueStatus(request)}). Publisher will read the latest timeline posts and send a screenshot for approval.`);
     return;
   }
   if (/^\/quote-retweet(@\w+)?\s+/i.test(ctx.message.text)) {
     const rest = ctx.message.text.replace(/^\/quote-retweet(@\w+)?\s*/i, "").trim();
-    const [requestId, ...textParts] = rest.split(/\s+/);
-    const text = textParts.join(" ").trim();
-    const request = requestId ? getRetweetRequest(requestId) : undefined;
+    const { reference, remainder: text } = splitReferenceAndRemainder(rest);
+    const resolution = resolveRetweetReference(reference ?? "");
+    const request = retweetFromResolution(resolution);
     if (!request || !text) {
+      if (!request) {
+        recordReferenceMiss("retweet", "quote_retweet_text_command", resolution);
+      }
       await ctx.reply("Usage: /quote_retweet full_retweet_id comment");
       return;
     }
@@ -587,9 +738,11 @@ bot.on("text", async (ctx) => {
   const pendingQuoteRetweetId = getSetting(`awaiting_quote_retweet:${id}`);
 
   if (pendingQuoteRetweetId) {
-    const request = getRetweetRequest(pendingQuoteRetweetId);
+    const resolution = resolveRetweetReference(pendingQuoteRetweetId);
+    const request = retweetFromResolution(resolution);
     setSetting(`awaiting_quote_retweet:${id}`, "");
     if (!request) {
+      recordReferenceMiss("retweet", "pending_quote_text", resolution);
       await ctx.reply("That retweet request no longer exists.");
       return;
     }
@@ -608,10 +761,12 @@ bot.on("text", async (ctx) => {
   }
 
   if (pendingDraftId) {
-    const draft = getDraft(pendingDraftId);
+    const resolution = resolveDraftReference(pendingDraftId);
+    const draft = draftFromResolution(resolution);
     if (!draft) {
       setSetting(`awaiting_edit:${id}`, "");
-      await ctx.reply("That draft no longer exists.");
+      recordReferenceMiss("draft", "pending_edit_text", resolution);
+      await ctx.reply(draftNotFoundMessage("That draft no longer exists."));
       return;
     }
     if (!canEditDraft(draft.status)) {
@@ -636,12 +791,58 @@ bot.on("text", async (ctx) => {
   }
 });
 
-bot.telegram
-  .setMyCommands(telegramCommands)
-  .then(() => bot.launch())
+bot.catch((error) => {
+  const reason = error instanceof Error ? error.message : String(error);
+  recordEvent(null, "bot.handler_failed", { reason });
+  console.error(`telegram bot handler failed: ${reason}`);
+});
+
+async function updateCommandMenu(): Promise<void> {
+  await Promise.race([
+    bot.telegram.setMyCommands(telegramCommands),
+    new Promise<never>((_, reject) => {
+      setTimeout(() => reject(new Error("Timed out updating Telegram command menu")), 10000);
+    }),
+  ]);
+}
+
+async function verifyTelegramApi(): Promise<void> {
+  await Promise.race([
+    bot.telegram.getMe(),
+    new Promise<never>((_, reject) => {
+      setTimeout(() => reject(new Error("Timed out reaching Telegram Bot API")), 15000);
+    }),
+  ]);
+}
+
+verifyTelegramApi()
   .then(() => {
+    void bot.launch().catch((error) => {
+      const reason = formatActionError(error);
+      recordEvent(null, "bot.polling_failed", { reason });
+      console.error(`telegram bot polling failed: ${reason}`);
+      process.exit(1);
+    });
     console.log("telegram bot started");
-    console.log("telegram command menu updated");
+    void updateCommandMenu()
+      .then(() => {
+        console.log("telegram command menu updated");
+      })
+      .catch((error) => {
+        const reason = formatActionError(error);
+        recordEvent(null, "bot.command_menu_update_failed", { reason });
+        console.error(`telegram command menu update failed: ${reason}`);
+      });
+    void drainPendingTelegramNotifications();
+    setInterval(() => {
+      void drainPendingTelegramNotifications();
+    }, 10000).unref();
+  })
+  .catch((error) => {
+    const reason = formatActionError(error);
+    recordEvent(null, "bot.launch_failed", { reason });
+    console.error(`telegram bot startup failed: ${reason}`);
+    process.exit(1);
   });
 
 process.once("SIGINT", () => bot.stop("SIGINT"));
